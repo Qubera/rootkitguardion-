@@ -13,17 +13,17 @@ sys.path.insert(0, os.path.dirname(__file__))
 import customtkinter as ctk
 import threading
 import subprocess
+import re
 import requests
 import joblib
 import pandas as pd
 import numpy as np
-from tkinter import filedialog
+from tkinter import filedialog, messagebox
 from pathlib import Path
 from datetime import datetime
 
 from process_monitor import ProcessMonitor
 from rootkit_checker import RootkitChecker
-from notifier import notify_threat
 from logger import get_logger
 from config_loader import cfg
 from i18n import t, set_lang, get_lang
@@ -115,6 +115,7 @@ class RootkitGuard(ctk.CTk):
             "filename": "", "filepath": "", "timestamp": "",
             "top_ports": [], "max_proba": 0.0,
         }
+        self._last_rootkit = {}
         self._prev_scan = {}
         self._api_available = False
         self._api_proc      = None
@@ -189,7 +190,6 @@ class RootkitGuard(ctk.CTk):
             self._last_autoscan = (threat, count)
             self.after(0, lambda m=msg, c=color: self.api_lbl.configure(
                 text=f"● {m}", text_color=c))
-            notify_threat(threat, f"Авто-сканирование при запуске: {count} находок")
             if threat == "ВЫСОКАЯ":
                 self.after(500, lambda: threading.Thread(
                     target=self._run_rootkit_local, daemon=True).start())
@@ -883,7 +883,6 @@ class RootkitGuard(ctk.CTk):
             self._store_scan(data, path, ts)
             self._print_results(log_ui, data, "локальный")
             self.scan_progress.set(1.0)
-            notify_threat(threat, f"{Path(path).name}: {n_anom} аномалий ({pct:.1f}%)")
             # При ВЫСОКОЙ угрозе — автоматически запускаем Rootkit Scan
             if threat == "ВЫСОКАЯ":
                 log_ui("\n  🔴 ВЫСОКАЯ УГРОЗА — автоматически запускаю Rootkit Scan...")
@@ -1044,16 +1043,294 @@ class RootkitGuard(ctk.CTk):
         self.rk_progress.pack(fill="x", padx=20, pady=(4, 0))
         self.rk_progress.set(0)
 
+        self.rk_fix_cmd = ""
+        self.rk_advice = ctk.CTkFrame(frame, fg_color="#111827", corner_radius=8)
+        self.rk_advice.pack(fill="x", padx=20, pady=(8, 4))
+        self.rk_advice_lbl = ctk.CTkLabel(
+            self.rk_advice,
+            text="Запусти проверку — здесь появится краткое объяснение угрозы и команда устранения.",
+            anchor="w", justify="left", wraplength=900,
+            text_color="#d1d5db", font=ctk.CTkFont(size=12))
+        self.rk_advice_lbl.pack(fill="x", padx=12, pady=(10, 6))
+
+        fix_row = ctk.CTkFrame(self.rk_advice, fg_color="#0b1020", corner_radius=10)
+        fix_row.pack(fill="x", padx=12, pady=(0, 10))
+        self.rk_fix_box = ctk.CTkTextbox(
+            fix_row, height=54, fg_color="#0b1020", border_width=0,
+            text_color="#e5e7eb", font=ctk.CTkFont(family="monospace", size=12))
+        self.rk_fix_box.pack(side="left", fill="x", expand=True, padx=(10, 6), pady=8)
+        self.rk_fix_box.insert("1.0", "# Команда появится после скана")
+        self.rk_fix_box.configure(state="disabled")
+        self.rk_fix_btn = ctk.CTkButton(
+            fix_row, text="▶", width=46, height=46, corner_radius=23,
+            fg_color="#16a34a", hover_color="#22c55e", state="disabled",
+            font=ctk.CTkFont(size=18, weight="bold"),
+            command=self._run_rootkit_fix_command)
+        self.rk_fix_btn.pack(side="right", padx=(6, 10), pady=8)
+
         self.rk_output = ctk.CTkTextbox(
             frame, font=ctk.CTkFont(family="monospace", size=12))
         self.rk_output.pack(fill="both", expand=True, padx=20, pady=5)
         return frame
+
+    def _set_rootkit_advice(self, summary: str, command: str = ""):
+        self.rk_fix_cmd = command.strip()
+        self.rk_advice.configure(fg_color="#111827")
+        self.rk_advice_lbl.configure(text=summary)
+        self.rk_fix_box.configure(state="normal")
+        self.rk_fix_box.configure(text_color="#e5e7eb")
+        self.rk_fix_box.delete("1.0", "end")
+        self.rk_fix_box.insert("1.0", self.rk_fix_cmd or "# Нет команды для автоматического устранения")
+        self.rk_fix_box.configure(state="disabled")
+        self.rk_fix_btn.configure(
+            text="▶",
+            fg_color="#16a34a",
+            hover_color="#22c55e",
+            state="normal" if self.rk_fix_cmd else "disabled",
+        )
+
+    def _mark_rootkit_fix_done(self):
+        self.rk_advice.configure(fg_color="#0b1220")
+        self.rk_advice_lbl.configure(text="Quick Fix запущен. После завершения команды запусти повторную проверку.")
+        self.rk_fix_box.configure(state="normal")
+        self.rk_fix_box.configure(text_color="#9ca3af")
+        self.rk_fix_box.configure(state="disabled")
+        self.rk_fix_btn.configure(
+            text="✅",
+            fg_color="#14532d",
+            hover_color="#14532d",
+            state="disabled",
+        )
+
+    def _build_rootkit_advice(self, findings: list, threat: str) -> tuple:
+        def field(f, name, default=""):
+            return f.get(name, default) if isinstance(f, dict) else getattr(f, name, default)
+
+        if not findings:
+            return (
+                "OK: признаков rootkit не найдено. Поддерживай систему обновленной и запускай скан после подозрительной активности.",
+                "",
+            )
+
+        descriptions = " ".join(field(f, "description") for f in findings)
+        details = " | ".join((field(f, "detail") or "") for f in findings)
+        all_text = (descriptions + " " + details).lower()
+        pids = sorted(set(re.findall(r"PID\s+(\d+)", details)))
+        suid_paths = sorted(set(re.findall(r"(/(?:tmp|var/tmp|dev/shm|home)/[^\s|]+)\s+mode=", details)))
+        found_modules = sorted(set(re.findall(r"(?:модуль[^\s]*|module[^\s]*)\s*[:\s]+(\S+)", all_text, re.IGNORECASE)))
+        # Также ищем имена модулей из detail полей
+        for f in findings:
+            d = (field(f, "detail") or "").lower()
+            for mod in ["diamorphine", "reptile", "azazel", "kbeast", "suterusu",
+                        "adore", "knark", "phalanx", "mood-nt", "enyelkm"]:
+                if mod in d:
+                    found_modules.append(mod)
+
+        commands = []
+        summary_bits = []
+
+        # ── Базовые контрмеры ─────────────────────────────────
+        if pids:
+            commands.append("sudo kill -9 " + " ".join(pids))
+
+        if suid_paths:
+            commands.extend(f"sudo chmod u-s '{path}'" for path in suid_paths)
+
+        if "ld.so.preload" in all_text:
+            commands.append("sudo truncate -s 0 /etc/ld.so.preload")
+            summary_bits.append("Обнаружена LD_PRELOAD инъекция. Файл /etc/ld.so.preload очищен.")
+
+        # ── Контрмеры для конкретных руткитов ────────────────
+        KNOWN_ROOTKITS = {
+            "diamorphine": {
+                "name": "Diamorphine",
+                "detect": ["diamorphine"],
+                "summary": "Обнаружен rootkit Diamorphine — выгружаю модуль, чищу систему. Используй 'sudo reboot' после.",
+                "commands": [
+                    "echo '=== [1/4] Выгружаем модуль diamorphine ==='",
+                    "sudo rmmod diamorphine 2>/dev/null; sudo modprobe -r diamorphine 2>/dev/null; echo '✓ Модуль выгружен'",
+                    "echo '=== [2/4] Удаляем файлы diamorphine ==='",
+                    "sudo find /lib/modules -name '*diamorphine*' -delete 2>/dev/null",
+                    "sudo find /usr/src -name '*diamorphine*' -type d -exec rm -rf {} + 2>/dev/null",
+                    "sudo find /tmp /var/tmp /dev/shm -name '*diamorphine*' -delete 2>/dev/null",
+                    "echo '✓ Файлы удалены'",
+                    "echo '=== [3/4] Чистим остатки ==='",
+                    "sudo updatedb 2>/dev/null; sudo locate diamorphine 2>/dev/null | while read f; do sudo rm -rf \"$f\"; done 2>/dev/null",
+                    "echo '✓ Остатки удалены'",
+                    "echo '=== [4/4] Итог ==='",
+                    "if sudo lsmod 2>/dev/null | grep -qi diamorphine; then echo '⚠️  Модуль не выгружен — попробуй: sudo reboot'; else echo '✅ Diamorphine удалён! Рекомендуется перезагрузка: sudo reboot'; fi",
+                ],
+            },
+            "reptile": {
+                "name": "Reptile",
+                "detect": ["reptile"],
+                "summary": "Обнаружен rootkit Reptile — LKM rootkit с бэкдором и скрытием файлов.",
+                "commands": [
+                    "sudo rmmod reptile 2>/dev/null; sudo modprobe -r reptile 2>/dev/null",
+                    "sudo find /lib/modules -name '*reptile*' -delete 2>/dev/null",
+                    "sudo find /usr/src -name '*reptile*' -type d -exec rm -rf {} + 2>/dev/null",
+                    "sudo find /tmp /var/tmp /dev/shm -name '*reptile*' -delete 2>/dev/null",
+                    "sudo updatedb 2>/dev/null; sudo locate reptile | while read f; do sudo rm -rf \"$f\"; done 2>/dev/null",
+                    "echo '✅ Reptile удалён. Рекомендуется перезагрузка: sudo reboot'",
+                ],
+            },
+            "azazel": {
+                "name": "Azazel",
+                "detect": ["azazel"],
+                "summary": "Обнаружен rootkit Azazel — LD_PRELOAD руткит с бэкдор-паролем.",
+                "commands": [
+                    "sudo truncate -s 0 /etc/ld.so.preload",
+                    "sudo rm -f /lib/libselinux.so /lib/libbadchoice.so 2>/dev/null",
+                    "sudo updatedb 2>/dev/null; sudo locate azazel | grep -v proc | while read f; do sudo rm -rf \"$f\"; done 2>/dev/null",
+                    "echo '✅ Azazel удалён. LD_PRELOAD очищен. Перезагрузка рекомендуется.'",
+                ],
+            },
+            "kbeast": {
+                "name": "KBeast",
+                "detect": ["kbeast", "kbeast-v1"],
+                "summary": "Обнаружен rootkit KBeast — LKM руткит с бэкдором и сниффером.",
+                "commands": [
+                    "sudo rmmod kbeast 2>/dev/null; sudo modprobe -r kbeast 2>/dev/null",
+                    "sudo rm -rf /lib/modules/*/extra/kbeast* /boot/System.map.kbeast 2>/dev/null",
+                    "sudo find /usr/src -name '*kbeast*' -type d -exec rm -rf {} + 2>/dev/null",
+                    "sudo find /tmp /var/tmp /dev/shm -name '*kbeast*' -delete 2>/dev/null",
+                    "echo '✅ KBeast удалён. Рекомендуется перезагрузка.'",
+                ],
+            },
+            "suterusu": {
+                "name": "Suterusu",
+                "detect": ["suterusu"],
+                "summary": "Обнаружен rootkit Suterusu — LKM руткит с inline hooking системных вызовов.",
+                "commands": [
+                    "sudo rmmod suterusu 2>/dev/null; sudo modprobe -r suterusu 2>/dev/null",
+                    "sudo find /lib/modules -name '*suterusu*' -delete 2>/dev/null",
+                    "sudo rm -rf /tmp/.suterusu /dev/shm/.suterusu 2>/dev/null",
+                    "sudo updatedb 2>/dev/null; sudo locate suterusu | while read f; do sudo rm -rf \"$f\"; done 2>/dev/null",
+                    "echo '✅ Suterusu удалён. Рекомендуется перезагрузка.'",
+                ],
+            },
+            "adore": {
+                "name": "Adore-ng",
+                "detect": ["adore"],
+                "summary": "Обнаружен rootkit Adore-ng — LKM руткит, скрывает файлы и процессы.",
+                "commands": [
+                    "sudo rmmod adore 2>/dev/null; sudo rmmod adore-ng 2>/dev/null",
+                    "sudo find /lib/modules -name '*adore*' -delete 2>/dev/null",
+                    "sudo find /usr/src -name '*adore*' -type d -exec rm -rf {} + 2>/dev/null",
+                    "sudo updatedb 2>/dev/null; sudo locate adore | while read f; do sudo rm -rf \"$f\"; done 2>/dev/null",
+                    "echo '✅ Adore-ng удалён. Рекомендуется перезагрузка.'",
+                ],
+            },
+            "knark": {
+                "name": "Knark",
+                "detect": ["knark"],
+                "summary": "Обнаружен rootkit Knark — один из старейших LKM руткитов.",
+                "commands": [
+                    "sudo rmmod knark 2>/dev/null",
+                    "sudo find /lib/modules -name '*knark*' -delete 2>/dev/null",
+                    "sudo updatedb 2>/dev/null; sudo locate knark | while read f; do sudo rm -rf \"$f\"; done 2>/dev/null",
+                    "echo '✅ Knark удалён.'",
+                ],
+            },
+        }
+
+        detected_rootkits = []
+        for rk_key, rk_info in KNOWN_ROOTKITS.items():
+            if any(pattern in all_text for pattern in rk_info["detect"]):
+                detected_rootkits.append(rk_info)
+                summary_bits.append(rk_info["summary"])
+                commands.extend(rk_info["commands"])
+
+        # ── Общие контрмеры (если не сработали специфические) ─
+        if not detected_rootkits:
+            # Проверка на скрытые модули ядра
+            hidden_modules = re.findall(r"(?:скрыты от lsmod|скрытый модуль|отсутствует в lsmod)[^.]*?(\S+)", all_text, re.IGNORECASE)
+            if hidden_modules:
+                for mod in hidden_modules[:5]:
+                    commands.append(f"sudo rmmod {mod} 2>/dev/null; sudo modprobe -r {mod} 2>/dev/null")
+                summary_bits.append("Обнаружены скрытые от lsmod модули ядра — попытка выгрузки.")
+
+            if any(field(f, "category") == "suspicious_port" for f in findings):
+                summary_bits.append("Обнаружено подозрительное TCP-соединение: возможен reverse shell или C2-канал.")
+                # Сброс всех подозрительных соединений
+                susp_ports = re.findall(r"port\s*(\d+)", all_text)
+                if susp_ports:
+                    for port in susp_ports[:5]:
+                        commands.append(f"sudo ss -tupn 'sport = :{port}' | tail -n+2 | awk '{{print $6}}' | cut -d',' -f1 | cut -d'=' -f2 | xargs -r sudo kill -9 2>/dev/null")
+                        commands.append(f"sudo lsof -i :{port} | awk 'NR>1{{print $2}}' | xargs -r sudo kill -9 2>/dev/null")
+
+            if any(field(f, "category") == "privilege_escalation" for f in findings):
+                summary_bits.append("Есть признаки privilege escalation: root-процесс или SUID root-артефакт из пользовательского контекста.")
+                commands.append("sudo find /tmp /var/tmp /dev/shm -type f -perm -4000 -exec chmod u-s {} + 2>/dev/null")
+                commands.append("sudo find /home -type f -perm -4000 -exec chmod u-s {} + 2>/dev/null")
+
+            if any(field(f, "category") in ("kernel_module", "kernel_module_inconsistency", "module_disappeared") for f in findings):
+                summary_bits.append("Есть признаки вмешательства в kernel modules: видимый, скрытый или исчезнувший подозрительный модуль.")
+                commands.append("sudo journalctl -k --no-pager -n 100 2>/dev/null | grep -i 'rootkit\\|hide\\|module\\|load'")
+
+            if not summary_bits:
+                summary_bits.append(f"Обнаружены rootkit-индикаторы: уровень угрозы {threat}.")
+
+        # ── Всегда добавляем диагностику ───────────────────────
+        commands.append("sudo journalctl -k -n 120 --no-pager && sudo ss -tulpn")
+        commands.append("echo '⚠️  После ручного удаления перезагрузи систему: sudo reboot'")
+
+        # Убираем дубликаты команд
+        seen = set()
+        unique_commands = []
+        for cmd in commands:
+            cmd_norm = cmd.strip()
+            if cmd_norm not in seen:
+                seen.add(cmd_norm)
+                unique_commands.append(cmd_norm)
+
+        return (" ".join(summary_bits), " && ".join(unique_commands))
+
+    def _run_rootkit_fix_command(self):
+        command = self.rk_fix_cmd.strip()
+        if not command:
+            return
+        if not messagebox.askyesno("RootkitGuard", f"Выполнить команду устранения?\n\n{command}"):
+            return
+        self.rk_fix_btn.configure(text="⏳", state="disabled", fg_color="#ca8a04", hover_color="#ca8a04")
+        threading.Thread(target=self._execute_rootkit_fix_command, args=(command,), daemon=True).start()
+
+    def _execute_rootkit_fix_command(self, command: str):
+        try:
+            terminal_cmd = f"{command}; echo; read -p 'Нажми Enter чтобы закрыть...'"
+            try:
+                subprocess.Popen(["x-terminal-emulator", "-e", "bash", "-lc", terminal_cmd])
+            except Exception:
+                subprocess.Popen(["gnome-terminal", "--", "bash", "-lc", terminal_cmd])
+            self.after(0, lambda: (
+                self.rk_status.configure(text="Команда устранения запущена", text_color="#f39c12"),
+                self._mark_rootkit_fix_done(),
+            ))
+        except Exception as e:
+            try:
+                subprocess.Popen(["bash", "-lc", command])
+                self.after(0, lambda: (
+                    self.rk_status.configure(text="Команда устранения запущена", text_color="#f39c12"),
+                    self._mark_rootkit_fix_done(),
+                ))
+                return
+            except Exception:
+                pass
+            self.after(0, lambda err=e: (
+                self.rk_status.configure(text=f"Ошибка запуска команды: {err}", text_color="red"),
+                self.rk_fix_btn.configure(text="▶", state="normal", fg_color="#16a34a", hover_color="#22c55e"),
+            ))
+            log.error(f"Fix command error: {e}")
 
     def _run_rootkit_local(self):
         self.rk_output.configure(state="normal")
         self.rk_output.delete("1.0", "end")
         self.rk_status.configure(text="Сканирование системы...", text_color="yellow")
         self.rk_progress.set(0)
+        self.after(0, lambda: self._set_rootkit_advice(
+            "Сканирование идет. После завершения появится краткое объяснение и команда устранения.",
+            "",
+        ))
         # Сброс карточек
         for card, lbl in self._rk_cards:
             card.configure(fg_color="#2b2b2b")
@@ -1104,6 +1381,21 @@ class RootkitGuard(ctk.CTk):
                       else "НИЗКАЯ" if all_findings else "ЧИСТАЯ")
             color = {"ВЫСОКАЯ": "#e74c3c", "СРЕДНЯЯ": "#f39c12",
                      "НИЗКАЯ": "#f39c12", "ЧИСТАЯ": "#2dc97e"}.get(threat, "gray")
+            self._last_rootkit = {
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "threat": threat,
+                "total_checks": len(check_fns),
+                "findings_count": len(all_findings),
+                "findings": [
+                    {
+                        "category": f.category,
+                        "severity": f.severity,
+                        "description": f.description,
+                        "detail": f.detail,
+                    }
+                    for f in all_findings
+                ],
+            }
 
             log_ui(f"\n{'='*52}")
             log_ui("  ИТОГ ROOTKIT SCAN")
@@ -1118,7 +1410,8 @@ class RootkitGuard(ctk.CTk):
             self.rk_status.configure(text="Завершено", text_color="#2dc97e")
             self.rk_threat_lbl.configure(text=f"Угроза: {threat}", text_color=color)
             self.rk_progress.set(1.0)
-            notify_threat(threat, f"Rootkit scan: {len(all_findings)} находок")
+            summary, command = self._build_rootkit_advice(all_findings, threat)
+            self.after(0, lambda s=summary, c=command: self._set_rootkit_advice(s, c))
 
         except Exception as e:
             log_ui(f"[!] Ошибка: {e}")
@@ -1150,6 +1443,8 @@ class RootkitGuard(ctk.CTk):
                     log_ui(f"  [{f['severity']}] {f['description']}")
                 self.rk_status.configure(text="Готово (API)", text_color="#2dc97e")
                 self.rk_threat_lbl.configure(text=f"Угроза: {threat}", text_color=color)
+                summary, command = self._build_rootkit_advice(data.get("findings", []), threat)
+                self.after(0, lambda s=summary, c=command: self._set_rootkit_advice(s, c))
             else:
                 log_ui(f"[!] API ошибка: {resp.status_code}")
         except Exception as e:
@@ -1378,6 +1673,13 @@ class RootkitGuard(ctk.CTk):
         return frame
 
     def _update_report_info(self):
+        if self._last_rootkit:
+            r = self._last_rootkit
+            self.report_info_lbl.configure(
+                text=f"Rootkit Scan: {r['timestamp']}   |   "
+                     f"Находок: {r['findings_count']}   |   Угроза: {r['threat']}")
+            return
+
         s = self._last_scan
         if s["total"] == 0:
             self.report_info_lbl.configure(
@@ -1389,6 +1691,10 @@ class RootkitGuard(ctk.CTk):
                  f"Угроза: {s['threat']}")
 
     def _unique_name(self, ext: str) -> str:
+        if self._last_rootkit:
+            ts = self._last_rootkit["timestamp"].replace(":", "-").replace(" ", "_")
+            return f"report_rootkit_{ts}.{ext}"
+
         s = self._last_scan
         ts = (s["timestamp"].replace(":", "-").replace(" ", "_")
               if s["timestamp"] else datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
@@ -1399,6 +1705,57 @@ class RootkitGuard(ctk.CTk):
         self._update_report_info()
         self.report_box.configure(state="normal")
         self.report_box.delete("1.0", "end")
+        if self._last_rootkit:
+            r = self._last_rootkit
+            out_name = self._unique_name("txt")
+            out_path = Path("reports") / out_name
+            findings = r.get("findings", [])
+            finding_lines = []
+            for i, f in enumerate(findings, 1):
+                finding_lines.append(
+                    f"  {i}. [{f.get('severity', '—')}] {f.get('category', '—')}\n"
+                    f"     {f.get('description', '')}\n"
+                    f"     Детали: {f.get('detail', '—') or '—'}"
+                )
+            findings_text = "\n".join(finding_lines) if finding_lines else "  Находок нет."
+            conclusion = (
+                "⚠  НЕМЕДЛЕННОЕ РАССЛЕДОВАНИЕ ТРЕБУЕТСЯ"
+                if r["threat"] == "ВЫСОКАЯ"
+                else "⚡ Рекомендуется усиленный мониторинг"
+                if r["threat"] in ("СРЕДНЯЯ", "НИЗКАЯ")
+                else "✅ Система чиста. Признаков rootkit не обнаружено."
+            )
+            rpt = f"""
+╔══════════════════════════════════════════════════════════╗
+║          ROOTKITGUARD — ОТЧЁТ ROOTKIT SCAN              ║
+╚══════════════════════════════════════════════════════════╝
+  Дата:             {r['timestamp']}
+  Версия:           RootkitGuard v{cfg.get('app',{}).get('version','2.1')}
+  Тип проверки:     Rootkit Scan
+──────────────────────────────────────────────────────────
+  РЕЗУЛЬТАТЫ ПРОВЕРОК
+──────────────────────────────────────────────────────────
+  Проверок выполнено:  {r['total_checks']}
+  Находок:             {r['findings_count']}
+  Уровень угрозы:      {r['threat']}
+──────────────────────────────────────────────────────────
+  НАХОДКИ
+──────────────────────────────────────────────────────────
+{findings_text}
+──────────────────────────────────────────────────────────
+  ЗАКЛЮЧЕНИЕ
+──────────────────────────────────────────────────────────
+  {conclusion}
+──────────────────────────────────────────────────────────
+  МУИТ · Алматы · 2026 · Alin G.T.
+"""
+            self.report_box.insert("end", rpt)
+            self.report_box.configure(state="disabled")
+            Path("reports").mkdir(exist_ok=True)
+            out_path.write_text(rpt, encoding="utf-8")
+            self.report_status.configure(text=f"✓ Сохранено: reports/{out_name}")
+            return
+
         s = self._last_scan
         out_name = self._unique_name("txt")
         out_path = Path("reports") / out_name
