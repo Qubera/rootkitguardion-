@@ -60,7 +60,7 @@ Base.metadata.create_all(engine)
 app = FastAPI(
     title="RootkitGuard API",
     description="API для обнаружения rootkit-подобных аномалий",
-    version="2.0.0",
+    version="2.1.0",
 )
 app.add_middleware(
     CORSMiddleware,
@@ -105,7 +105,7 @@ class ReportRequest(BaseModel):
 def root():
     return {
         "service":      "RootkitGuard API",
-        "version":      "2.0.0",
+        "version":      "2.1.0",
         "model_loaded": MODEL_LOADED,
         "endpoints":    ["/scan", "/rootkit/scan", "/history",
                          "/report/send", "/report/pdf/{scan_id}",
